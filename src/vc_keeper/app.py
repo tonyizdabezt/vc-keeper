@@ -12,6 +12,8 @@ from typing import Any
 
 import discord
 
+from vc_keeper.spotify import SpotifyPresence
+
 log = logging.getLogger("vc_keeper")
 
 EXIT_OK = 0
@@ -25,10 +27,17 @@ JOIN_TIMEOUT_S = 120.0
 SNOWFLAKE = re.compile(r"^\d{16,22}$")
 
 KEPT_EVENTS = frozenset(
-    {"READY", "READY_SUPPLEMENTAL", "RESUMED", "GUILD_CREATE", "VOICE_STATE_UPDATE", "VOICE_SERVER_UPDATE"}
+    {
+        "READY",
+        "READY_SUPPLEMENTAL",
+        "RESUMED",
+        "GUILD_CREATE",
+        "SESSIONS_REPLACE",
+        "VOICE_STATE_UPDATE",
+        "VOICE_SERVER_UPDATE",
+    }
 )
 UNUSED_READY_KEYS = (
-    "connected_accounts",
     "experiments",
     "guild_experiments",
     "guild_join_requests",
@@ -53,6 +62,7 @@ class Config:
     guild_id: int
     channel_id: int
     self_deaf: bool
+    spotify_presence: bool
     cooldown_min_s: float
     cooldown_max_s: float
     log_level: str
@@ -93,6 +103,12 @@ class Config:
             problems.append("REJOIN_COOLDOWN_MAX must be >= REJOIN_COOLDOWN_MIN")
 
         self_deaf = os.environ.get("SELF_DEAF", "false").strip().lower() in {"1", "true", "yes", "on"}
+        spotify_presence = os.environ.get("SPOTIFY_PRESENCE", "true").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
         log_level = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
         if log_level not in {"DEBUG", "INFO", "WARNING", "ERROR"}:
             problems.append("LOG_LEVEL must be DEBUG, INFO, WARNING or ERROR")
@@ -100,7 +116,16 @@ class Config:
         if problems:
             raise ConfigError("; ".join(problems))
 
-        return cls(token, guild_id, channel_id, self_deaf, cooldown_min, cooldown_max, log_level)
+        return cls(
+            token,
+            guild_id,
+            channel_id,
+            self_deaf,
+            spotify_presence,
+            cooldown_min,
+            cooldown_max,
+            log_level,
+        )
 
 
 # --------------------------------------------------------------------------- gateway stripping
@@ -109,6 +134,9 @@ class Config:
 def _strip_ready(data: dict[str, Any]) -> None:
     for key in UNUSED_READY_KEYS:
         data.pop(key, None)
+    accounts = data.get("connected_accounts")
+    if isinstance(accounts, list):
+        data["connected_accounts"] = [a for a in accounts if a.get("type") == "spotify"]
 
 
 def _strip_ready_supplemental(data: Any, extra: dict[str, Any], guild_id: int) -> None:
@@ -147,6 +175,8 @@ class VcKeeper(discord.Client):
         self._kicked = False
         self._ready_seen = False
         self._supervisor: asyncio.Task[None] | None = None
+        self._spotify: SpotifyPresence | None = SpotifyPresence(self) if config.spotify_presence else None
+        self._spotify_task: asyncio.Task[None] | None = None
         self._shutdown: asyncio.Task[None] | None = None
         self._strip_gateway()
 
@@ -170,6 +200,9 @@ class VcKeeper(discord.Client):
     async def setup_hook(self) -> None:
         self._supervisor = asyncio.create_task(self._supervise(), name="vc-keeper-supervisor")
         self._supervisor.add_done_callback(self._on_supervisor_done)
+        if self._spotify is not None:
+            self._spotify_task = asyncio.create_task(self._spotify.run(), name="vc-keeper-spotify")
+            self._spotify_task.add_done_callback(self._on_spotify_done)
 
     def _on_supervisor_done(self, task: asyncio.Task[None]) -> None:
         if task.cancelled() or self.is_closed():
@@ -179,7 +212,16 @@ class VcKeeper(discord.Client):
         )
         self.request_shutdown()
 
+    def _on_spotify_done(self, task: asyncio.Task[None]) -> None:
+        if task.cancelled() or self.is_closed():
+            return
+        exc = task.exception()
+        if exc is not None:
+            log.error("spotify presence task stopped unexpectedly", exc_info=exc)
+
     def request_shutdown(self) -> None:
+        if self._spotify_task is not None and not self._spotify_task.done():
+            self._spotify_task.cancel()
         if self._shutdown is None:
             self._shutdown = asyncio.get_running_loop().create_task(self.close())
 
@@ -196,6 +238,14 @@ class VcKeeper(discord.Client):
     async def on_resumed(self) -> None:
         log.info("gateway session resumed")
         self._wake.set()
+
+    async def on_session_create(self, session: discord.Session) -> None:
+        if self._spotify is not None and not session.is_current() and not session.is_overall():
+            self._spotify.notify_sessions_changed()
+
+    async def on_session_delete(self, session: discord.Session) -> None:
+        if self._spotify is not None and not session.is_current() and not session.is_overall():
+            self._spotify.notify_sessions_changed()
 
     async def on_voice_state_update(
         self, member: discord.Member | discord.User, before: discord.VoiceState, after: discord.VoiceState
