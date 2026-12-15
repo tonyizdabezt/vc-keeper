@@ -10,7 +10,7 @@ ExecStart=/opt/vc-keeper/.venv/bin/vc-keeper
 EnvironmentFile=/etc/vc-keeper.env
 Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 Restart=always
-RestartSec=30
+RestartSec=5
 RestartPreventExitStatus=78
 
 DynamicUser=yes

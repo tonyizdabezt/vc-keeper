@@ -6,6 +6,7 @@ import datetime
 import json
 import logging
 import random
+import re
 import time
 from typing import Any
 
@@ -92,8 +93,19 @@ class SpotifyPresence:
     def notify_sessions_changed(self) -> None:
         self._session_changed.set()
 
+    def reset_presence(self) -> None:
+        self._published = None
+        self._session_changed.set()
+
     def _other_client_active(self) -> bool:
-        return any(not s.is_overall() and not s.is_current() for s in self._client.sessions)
+        for s in self._client.sessions:
+            if s.is_overall() or s.is_current():
+                continue
+            if s.client in (discord.ClientType.desktop, discord.ClientType.mobile, discord.ClientType.web):
+                return True
+            if any(a.type is discord.ActivityType.listening and a.name == "Spotify" for a in s.activities):
+                return True
+        return False
 
     def _spotify_connection(self) -> discord.Connection | None:
         for conn in self._client.connections:
@@ -289,12 +301,15 @@ class SpotifyPresence:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
+                        if isinstance(exc, aiohttp.WSServerHandshakeError) and exc.status == 401:
+                            self._token = None
                         failures += 1
                         delay = min(2.0**failures, MAX_BACKOFF_S) * random.uniform(0.8, 1.2)
+                        msg = re.sub(r"access_token=[^&'\s]+", "access_token=***", str(exc))
                         log.warning(
                             "spotify dealer error (%s: %s), retrying in %.0fs",
                             type(exc).__name__,
-                            exc,
+                            msg,
                             delay,
                         )
                         try:

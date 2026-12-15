@@ -10,7 +10,11 @@ import sys
 from dataclasses import dataclass
 from typing import Any
 
+import aiohttp
 import discord
+from curl_cffi.curl import CurlError
+from discord.utils import MISSING
+from discord.voice_state import ConnectionFlowState, VoiceConnectionState
 
 from vc_keeper.spotify import SpotifyPresence
 
@@ -97,8 +101,8 @@ class Config:
 
         guild_id = snowflake("DISCORD_GUILD_ID")
         channel_id = snowflake("DISCORD_CHANNEL_ID")
-        cooldown_min = seconds("REJOIN_COOLDOWN_MIN", 10)
-        cooldown_max = seconds("REJOIN_COOLDOWN_MAX", 120)
+        cooldown_min = seconds("REJOIN_COOLDOWN_MIN", 3)
+        cooldown_max = seconds("REJOIN_COOLDOWN_MAX", 10)
         if cooldown_max < cooldown_min:
             problems.append("REJOIN_COOLDOWN_MAX must be >= REJOIN_COOLDOWN_MIN")
 
@@ -197,6 +201,14 @@ class VcKeeper(discord.Client):
 
     # ---- lifecycle --------------------------------------------------------
 
+    async def headers_context(self) -> discord.HeadersContext:
+        try:
+            async with aiohttp.ClientSession() as session:
+                return await discord.HeadersContext.desktop(session)
+        except Exception as exc:
+            log.warning("desktop headers unavailable (%s), falling back to web", exc)
+            return await super().headers_context()
+
     async def setup_hook(self) -> None:
         self._supervisor = asyncio.create_task(self._supervise(), name="vc-keeper-supervisor")
         self._supervisor.add_done_callback(self._on_supervisor_done)
@@ -228,8 +240,17 @@ class VcKeeper(discord.Client):
     async def on_ready(self) -> None:
         assert self.user is not None
         if self._ready_seen:
-            log.warning("gateway session was replaced, shutting down so systemd restarts us clean")
-            self.request_shutdown()
+            log.warning("gateway session was replaced, reconnecting voice in-place")
+            vc = self._voice_client()
+            if vc is not None:
+                try:
+                    await vc.disconnect(force=True)
+                except Exception:
+                    pass
+            if self._spotify is not None:
+                self._spotify.reset_presence()
+            self._kicked = False
+            self._wake.set()
             return
         self._ready_seen = True
         log.info("logged in as %s (%s)", self.user, self.user.id)
@@ -354,7 +375,107 @@ class VcKeeper(discord.Client):
             else:
                 await vc.disconnect(force=True)
 
-        await channel.connect(self_mute=True, self_deaf=self.config.self_deaf, reconnect=True, timeout=30.0)
+        await channel.connect(
+            self_mute=True,
+            self_deaf=self.config.self_deaf,
+            reconnect=True,
+            timeout=20.0,
+            cls=_ResumableVoiceClient,
+        )
+
+
+class _ResumableVoiceState(VoiceConnectionState):
+    async def _inner_connect(
+        self, reconnect: bool, self_deaf: bool, self_mute: bool, self_video: bool, resume: bool
+    ) -> None:
+        if (
+            resume
+            and self.endpoint is not MISSING
+            and self.token is not MISSING
+            and self.session_id is not MISSING
+            and self.server_id is not MISSING
+        ):
+            previous_ws = self.ws
+            try:
+                resumed = False
+                prev_hook = self.hook
+
+                async def on_msg(ws: Any, msg: dict[str, Any]) -> None:
+                    nonlocal resumed
+                    if msg.get("op") == ws.RESUMED:
+                        resumed = True
+                    if prev_hook is not None:
+                        await prev_hook(ws, msg)
+
+                self.hook = on_msg
+                try:
+                    self.ws = await self._connect_websocket(True)
+                    self.ws.secret_key = self.secret_key
+                    while not resumed:
+                        await self.ws.poll_event()
+                    self.ws._hook = prev_hook or self.ws._hook
+                    self.state = ConnectionFlowState.connected
+                    return
+                except (discord.ConnectionClosed, CurlError, OSError):
+                    if self.ws is not MISSING and self.ws is not previous_ws:
+                        await self.ws.close()
+                finally:
+                    self.hook = prev_hook
+
+                try:
+                    self.ip = MISSING
+                    if self.socket is not MISSING:
+                        self._pause_socket_reader()
+                        self.socket.close()
+                    self._create_socket()
+                    self.ws = await self._connect_websocket(False)
+                    await self._handshake_websocket()
+                    return
+                except (discord.ConnectionClosed, CurlError, OSError) as exc:
+                    if self.ws is not MISSING and self.ws is not previous_ws:
+                        await self.ws.close()
+                    raise TimeoutError from exc
+            finally:
+                if previous_ws is not MISSING and previous_ws is not self.ws:
+                    await previous_ws.close()
+
+        await super()._inner_connect(reconnect, self_deaf, self_mute, self_video, resume)
+
+    async def _potential_reconnect(self) -> bool:
+        try:
+            await self._wait_for_state(
+                ConnectionFlowState.got_voice_server_update,
+                ConnectionFlowState.got_both_voice_updates,
+                ConnectionFlowState.disconnected,
+                timeout=60.0,
+            )
+        except TimeoutError:
+            return False
+        if self.state is ConnectionFlowState.disconnected:
+            return False
+
+        previous_ws = self.ws
+        try:
+            self.ip = MISSING
+            if self.socket is not MISSING:
+                self._pause_socket_reader()
+                self.socket.close()
+            self._create_socket()
+            self.ws = await self._connect_websocket(False)
+            await self._handshake_websocket()
+            return True
+        except (discord.ConnectionClosed, CurlError, TimeoutError, OSError):
+            if self.ws is not MISSING and self.ws is not previous_ws:
+                await self.ws.close()
+            return False
+        finally:
+            if previous_ws is not MISSING and previous_ws is not self.ws:
+                await previous_ws.close()
+
+
+class _ResumableVoiceClient(discord.VoiceClient):
+    def create_connection_state(self) -> VoiceConnectionState:
+        return _ResumableVoiceState(self)
 
 
 # --------------------------------------------------------------------------- entrypoint
@@ -366,6 +487,7 @@ def _setup_logging(level: str) -> None:
         fmt = "%(asctime)s " + fmt
     logging.basicConfig(level=level, format=fmt, stream=sys.stdout)
     logging.getLogger("discord").setLevel(level if level == "DEBUG" else "WARNING")
+    logging.getLogger("discord.voice_state").setLevel(level if level == "DEBUG" else "INFO")
 
 
 async def _run(config: Config) -> None:
