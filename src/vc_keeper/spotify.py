@@ -78,6 +78,10 @@ def _build_activity(
     return activity, (track_id, start_ms), end_ms
 
 
+def _has_spotify(session: discord.Session) -> bool:
+    return any(a.type is discord.ActivityType.listening and a.name == "Spotify" for a in session.activities)
+
+
 class SpotifyPresence:
     def __init__(self, client: discord.Client) -> None:
         self._client = client
@@ -93,19 +97,18 @@ class SpotifyPresence:
     def notify_sessions_changed(self) -> None:
         self._session_changed.set()
 
+    def notify_session_update(self, before: discord.Session, after: discord.Session) -> None:
+        if _has_spotify(before) != _has_spotify(after):
+            self._session_changed.set()
+
     def reset_presence(self) -> None:
         self._published = None
         self._session_changed.set()
 
     def _other_client_active(self) -> bool:
-        for s in self._client.sessions:
-            if s.is_overall() or s.is_current():
-                continue
-            if s.client in (discord.ClientType.desktop, discord.ClientType.mobile, discord.ClientType.web):
-                return True
-            if any(a.type is discord.ActivityType.listening and a.name == "Spotify" for a in s.activities):
-                return True
-        return False
+        return any(
+            not s.is_overall() and not s.is_current() and _has_spotify(s) for s in self._client.sessions
+        )
 
     def _spotify_connection(self) -> discord.Connection | None:
         for conn in self._client.connections:

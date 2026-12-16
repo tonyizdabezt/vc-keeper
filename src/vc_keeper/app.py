@@ -264,6 +264,10 @@ class VcKeeper(discord.Client):
         if self._spotify is not None and not session.is_current() and not session.is_overall():
             self._spotify.notify_sessions_changed()
 
+    async def on_session_update(self, before: discord.Session, after: discord.Session) -> None:
+        if self._spotify is not None and not after.is_current() and not after.is_overall():
+            self._spotify.notify_session_update(before, after)
+
     async def on_session_delete(self, session: discord.Session) -> None:
         if self._spotify is not None and not session.is_current() and not session.is_overall():
             self._spotify.notify_sessions_changed()
