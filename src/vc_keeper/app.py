@@ -389,6 +389,53 @@ class VcKeeper(discord.Client):
 
 
 class _ResumableVoiceState(VoiceConnectionState):
+    def __init__(self, voice_client: discord.VoiceClient, *, hook: Any = None) -> None:
+        super().__init__(voice_client, hook=hook)
+        self._awaiting_endpoint = False
+        self._waiting_for_server = False
+
+    async def _connect_websocket(self, resume: bool) -> Any:
+        ws = await super()._connect_websocket(resume)
+        raw_poll = ws.poll_event
+
+        async def poll_event() -> None:
+            try:
+                await raw_poll()
+            except discord.ConnectionClosed as exc:
+                if exc.code in (1001, 1006):
+                    exc.code = 4015
+                raise
+
+        ws.poll_event = poll_event
+        return ws
+
+    async def _fresh_handshake(self) -> None:
+        self.ip = MISSING
+        if self.socket is not MISSING:
+            self._pause_socket_reader()
+            self.socket.close()
+        self._create_socket()
+        self.ws = await self._connect_websocket(False)
+        await self._handshake_websocket()
+
+    async def voice_server_update(self, data: Any) -> None:
+        endpoint = data.get("endpoint")
+        token = data.get("token")
+        if token is None or endpoint is None:
+            self._awaiting_endpoint = True
+            await super().voice_server_update(data)
+            return
+
+        self._awaiting_endpoint = False
+        if self._waiting_for_server:
+            self.token = token
+            self.server_id = int(data.get("guild_id") or data["channel_id"])
+            self.endpoint = endpoint[6:] if endpoint.startswith("wss://") else endpoint
+            self.state = ConnectionFlowState.got_voice_server_update
+            return
+
+        await super().voice_server_update(data)
+
     async def _inner_connect(
         self, reconnect: bool, self_deaf: bool, self_mute: bool, self_video: bool, resume: bool
     ) -> None:
@@ -400,46 +447,60 @@ class _ResumableVoiceState(VoiceConnectionState):
             and self.server_id is not MISSING
         ):
             previous_ws = self.ws
+            self._waiting_for_server = True
             try:
-                resumed = False
-                prev_hook = self.hook
+                if not self._awaiting_endpoint:
+                    resumed = False
+                    prev_hook = self.hook
 
-                async def on_msg(ws: Any, msg: dict[str, Any]) -> None:
-                    nonlocal resumed
-                    if msg.get("op") == ws.RESUMED:
-                        resumed = True
-                    if prev_hook is not None:
-                        await prev_hook(ws, msg)
+                    async def on_msg(ws: Any, msg: dict[str, Any]) -> None:
+                        nonlocal resumed
+                        if msg.get("op") == ws.RESUMED:
+                            resumed = True
+                        if prev_hook is not None:
+                            await prev_hook(ws, msg)
 
-                self.hook = on_msg
+                    self.hook = on_msg
+                    try:
+                        self.ws = await self._connect_websocket(True)
+                        self.ws.secret_key = self.secret_key
+                        while not resumed:
+                            await self.ws.poll_event()
+                        self.ws._hook = prev_hook or self.ws._hook
+                        self.state = ConnectionFlowState.connected
+                        return
+                    except (discord.ConnectionClosed, CurlError, OSError):
+                        if self.ws is not MISSING and self.ws is not previous_ws:
+                            await self.ws.close()
+                    finally:
+                        self.hook = prev_hook
+
+                    if (
+                        self.state is not ConnectionFlowState.got_voice_server_update
+                        and not self._awaiting_endpoint
+                    ):
+                        try:
+                            await self._fresh_handshake()
+                            return
+                        except (discord.ConnectionClosed, CurlError, OSError):
+                            if self.ws is not MISSING and self.ws is not previous_ws:
+                                await self.ws.close()
+
+                await self._wait_for_state(
+                    ConnectionFlowState.got_voice_server_update,
+                    ConnectionFlowState.disconnected,
+                )
+                if self.state is ConnectionFlowState.disconnected:
+                    raise TimeoutError
                 try:
-                    self.ws = await self._connect_websocket(True)
-                    self.ws.secret_key = self.secret_key
-                    while not resumed:
-                        await self.ws.poll_event()
-                    self.ws._hook = prev_hook or self.ws._hook
-                    self.state = ConnectionFlowState.connected
-                    return
-                except (discord.ConnectionClosed, CurlError, OSError):
-                    if self.ws is not MISSING and self.ws is not previous_ws:
-                        await self.ws.close()
-                finally:
-                    self.hook = prev_hook
-
-                try:
-                    self.ip = MISSING
-                    if self.socket is not MISSING:
-                        self._pause_socket_reader()
-                        self.socket.close()
-                    self._create_socket()
-                    self.ws = await self._connect_websocket(False)
-                    await self._handshake_websocket()
+                    await self._fresh_handshake()
                     return
                 except (discord.ConnectionClosed, CurlError, OSError) as exc:
                     if self.ws is not MISSING and self.ws is not previous_ws:
                         await self.ws.close()
                     raise TimeoutError from exc
             finally:
+                self._waiting_for_server = False
                 if previous_ws is not MISSING and previous_ws is not self.ws:
                     await previous_ws.close()
 
@@ -460,13 +521,7 @@ class _ResumableVoiceState(VoiceConnectionState):
 
         previous_ws = self.ws
         try:
-            self.ip = MISSING
-            if self.socket is not MISSING:
-                self._pause_socket_reader()
-                self.socket.close()
-            self._create_socket()
-            self.ws = await self._connect_websocket(False)
-            await self._handshake_websocket()
+            await self._fresh_handshake()
             return True
         except (discord.ConnectionClosed, CurlError, TimeoutError, OSError):
             if self.ws is not MISSING and self.ws is not previous_ws:
