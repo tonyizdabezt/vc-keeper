@@ -181,6 +181,7 @@ class VcKeeper(discord.Client):
         self._supervisor: asyncio.Task[None] | None = None
         self._spotify: SpotifyPresence | None = SpotifyPresence(self) if config.spotify_presence else None
         self._spotify_task: asyncio.Task[None] | None = None
+        self._last_vc: discord.VoiceClient | None = None
         self._shutdown: asyncio.Task[None] | None = None
         self._strip_gateway()
 
@@ -237,16 +238,27 @@ class VcKeeper(discord.Client):
         if self._shutdown is None:
             self._shutdown = asyncio.get_running_loop().create_task(self.close())
 
+    async def _teardown_vc(self, vc: discord.VoiceClient | None) -> None:
+        if vc is None:
+            return
+        conn = vc._connection
+        for task in (conn._runner, conn._connector):
+            if task is not None and not task.done():
+                task.cancel()
+        try:
+            await vc.disconnect(force=True)
+        except Exception:
+            pass
+
     async def on_ready(self) -> None:
         assert self.user is not None
         if self._ready_seen:
             log.warning("gateway session was replaced, reconnecting voice in-place")
             vc = self._voice_client()
-            if vc is not None:
-                try:
-                    await vc.disconnect(force=True)
-                except Exception:
-                    pass
+            await self._teardown_vc(vc)
+            if self._last_vc is not vc:
+                await self._teardown_vc(self._last_vc)
+            self._last_vc = None
             if self._spotify is not None:
                 self._spotify.reset_presence()
             self._kicked = False
@@ -371,15 +383,18 @@ class VcKeeper(discord.Client):
                     if self._in_target():
                         return
                 log.warning("library reconnect didn't finish, starting fresh")
-                await vc.disconnect(force=True)
+                await self._teardown_vc(vc)
             elif vc.is_connected():
                 log.info("moving back to target channel")
                 await vc.move_to(channel)
                 return
             else:
-                await vc.disconnect(force=True)
+                await self._teardown_vc(vc)
 
-        await channel.connect(
+        if self._last_vc is not None and self._last_vc is not vc:
+            await self._teardown_vc(self._last_vc)
+
+        self._last_vc = await channel.connect(
             self_mute=True,
             self_deaf=self.config.self_deaf,
             reconnect=True,
@@ -393,6 +408,13 @@ class _ResumableVoiceState(VoiceConnectionState):
         super().__init__(voice_client, hook=hook)
         self._awaiting_endpoint = False
         self._waiting_for_server = False
+
+    async def _voice_disconnect(self) -> None:
+        if self.guild is not None and self.guild.voice_client is not self.voice_client:
+            self.state = ConnectionFlowState.disconnected
+            self._expecting_disconnect = True
+            return
+        await super()._voice_disconnect()
 
     async def _connect_websocket(self, resume: bool) -> Any:
         ws = await super()._connect_websocket(resume)
@@ -512,7 +534,7 @@ class _ResumableVoiceState(VoiceConnectionState):
                 ConnectionFlowState.got_voice_server_update,
                 ConnectionFlowState.got_both_voice_updates,
                 ConnectionFlowState.disconnected,
-                timeout=60.0,
+                timeout=15.0,
             )
         except TimeoutError:
             return False
